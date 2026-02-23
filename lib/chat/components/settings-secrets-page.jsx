@@ -2,7 +2,15 @@
 
 import { useState, useEffect } from 'react';
 import { KeyIcon, CopyIcon, CheckIcon, TrashIcon, RefreshIcon } from './icons.js';
-import { createNewApiKey, getApiKeys, deleteApiKey } from '../actions.js';
+import {
+  createNewApiKey,
+  getApiKeys,
+  deleteApiKey,
+  getCodexAuthStatus,
+  startCodexLogin,
+  getCodexLoginSession,
+  logoutCodex,
+} from '../actions.js';
 
 function timeAgo(ts) {
   if (!ts) return 'Never';
@@ -25,6 +33,11 @@ function formatDate(ts) {
     month: 'short',
     day: 'numeric',
   });
+}
+
+function formatDateTime(ts) {
+  if (!ts) return '—';
+  return new Date(ts).toLocaleString();
 }
 
 function CopyButton({ text }) {
@@ -241,6 +254,237 @@ function ApiKeySection() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Codex OAuth section
+// ─────────────────────────────────────────────────────────────────────────────
+
+function CodexOAuthSection() {
+  const [status, setStatus] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [busyAction, setBusyAction] = useState(null);
+  const [loginSession, setLoginSession] = useState(null);
+  const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
+
+  const loadStatus = async () => {
+    try {
+      const result = await getCodexAuthStatus();
+      if (result?.success) {
+        setStatus(result);
+        setError(null);
+      } else {
+        setError(result?.error || 'Failed to load Codex status');
+      }
+    } catch {
+      setError('Failed to load Codex status');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadStatus();
+  }, []);
+
+  useEffect(() => {
+    if (!loginSession?.sessionId) return;
+    if (loginSession.status !== 'running' && loginSession.status !== 'syncing') return;
+
+    let cancelled = false;
+    let polling = false;
+    const poll = async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const result = await getCodexLoginSession(loginSession.sessionId);
+        if (cancelled) return;
+        if (!result?.success || !result?.session) {
+          setError(result?.error || 'Failed to poll Codex login status');
+          setLoginSession((prev) => prev ? { ...prev, status: 'failed' } : prev);
+          return;
+        }
+        setLoginSession(result.session);
+        if (result.session.status === 'completed') {
+          setNotice('Codex login complete. OAuth token synced.');
+          setError(null);
+          await loadStatus();
+        } else if (result.session.status === 'failed') {
+          setError(result.session.error || 'Codex login failed');
+          await loadStatus();
+        }
+      } catch {
+        if (!cancelled) {
+          setError('Failed to poll Codex login status');
+        }
+      } finally {
+        polling = false;
+      }
+    };
+
+    poll();
+    const timer = setInterval(poll, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [loginSession?.sessionId, loginSession?.status]);
+
+  const handleSwitchToCodex = async () => {
+    if (busyAction) return;
+    setBusyAction('switch');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await startCodexLogin();
+      if (!result?.success) {
+        setError(result?.error || 'Failed to start Codex login');
+        return;
+      }
+      setLoginSession(result.session || null);
+      setNotice('Browser login started. Complete login in the opened page, or open the URL shown below.');
+
+      // Try to open browser directly from user gesture.
+      if (result?.session?.url) {
+        window.open(result.session.url, '_blank', 'noopener,noreferrer');
+      }
+    } catch {
+      setError('Failed to start Codex login');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (busyAction) return;
+    setBusyAction('logout');
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await logoutCodex();
+      if (!result?.success) {
+        setError(result?.codexLogoutError || result?.clearResult?.envError || 'Failed to logout Codex');
+      } else {
+        setLoginSession(null);
+        setNotice('Codex logout complete.');
+      }
+      await loadStatus();
+    } catch {
+      setError('Failed to logout Codex');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  if (loading) {
+    return <div className="h-14 animate-pulse rounded-md bg-border/50" />;
+  }
+
+  const canLogout = Boolean(status?.hasCodexSession || status?.openAIOAuthConfigured);
+  const running = loginSession?.status === 'running' || loginSession?.status === 'syncing';
+
+  return (
+    <div>
+      {error && (
+        <p className="text-sm text-destructive mb-4">{error}</p>
+      )}
+      {notice && (
+        <p className="text-sm text-green-600 dark:text-green-400 mb-4">{notice}</p>
+      )}
+
+      <div className="rounded-lg border bg-card p-4 mb-4">
+        <p className="text-sm">
+          {status?.hasCodexSession ? (
+            <>
+              Local Codex login active
+              {status?.email ? ` as ${status.email}` : ''}.
+            </>
+          ) : (
+            'No local Codex login found.'
+          )}
+        </p>
+        <p className="text-xs text-muted-foreground mt-1">
+          {status?.openAIOAuthConfigured
+            ? 'OPENAI_OAUTH_TOKEN is configured in this app.'
+            : 'OPENAI_OAUTH_TOKEN is not configured in this app.'}
+          {status?.openAIApiKeyConfigured ? ' OPENAI_API_KEY fallback is configured.' : ''}
+        </p>
+        {status?.expiresAt && (
+          <p className="text-xs text-muted-foreground mt-1">
+            Token expires: {formatDateTime(status.expiresAt)}
+          </p>
+        )}
+      </div>
+
+      {!status?.codexInstalled && (
+        <div className="rounded-lg border border-yellow-500/30 bg-yellow-500/5 p-4 mb-4">
+          <p className="text-sm text-yellow-700 dark:text-yellow-300">
+            Codex CLI was not found on this machine. Install Codex CLI first to use browser authentication.
+          </p>
+        </div>
+      )}
+
+      {loginSession && (
+        <div className="rounded-lg border bg-card p-4 mb-4">
+          <p className="text-sm font-medium mb-2">
+            Browser Login Status: {loginSession.status}
+          </p>
+          {loginSession?.url && (
+            <div className="mb-2">
+              <p className="text-xs text-muted-foreground mb-1">Login URL</p>
+              <div className="flex items-center gap-2">
+                <a
+                  href={loginSession.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs text-blue-500 hover:underline break-all"
+                >
+                  {loginSession.url}
+                </a>
+                <CopyButton text={loginSession.url} />
+              </div>
+            </div>
+          )}
+          {loginSession?.code && (
+            <div className="mb-2">
+              <p className="text-xs text-muted-foreground mb-1">Device code</p>
+              <div className="flex items-center gap-2">
+                <code className="rounded-md bg-muted px-2 py-1 text-xs font-mono">{loginSession.code}</code>
+                <CopyButton text={loginSession.code} />
+              </div>
+            </div>
+          )}
+          {loginSession?.error && (
+            <p className="text-xs text-destructive mt-2">{loginSession.error}</p>
+          )}
+          {loginSession?.message && (
+            <p className="text-xs text-muted-foreground mt-2">{loginSession.message}</p>
+          )}
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          onClick={handleSwitchToCodex}
+          disabled={busyAction !== null || !status?.codexInstalled || running}
+          className="inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-sm font-medium bg-foreground text-background hover:bg-foreground/90 disabled:opacity-50 disabled:pointer-events-none"
+        >
+          {busyAction === 'switch'
+            ? 'Starting...'
+            : (status?.hasCodexSession ? 'Login another Codex account' : 'Login with Codex')}
+        </button>
+
+        <button
+          onClick={handleLogout}
+          disabled={busyAction !== null || !canLogout || running}
+          className="inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-sm font-medium border border-border text-muted-foreground hover:text-destructive hover:border-destructive/50 disabled:opacity-50 disabled:pointer-events-none"
+        >
+          {busyAction === 'logout' ? 'Logging out...' : 'Logout Codex'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Main page
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -252,6 +496,13 @@ export function SettingsSecretsPage() {
         description="Authenticates external requests to /api endpoints. Pass via the x-api-key header."
       >
         <ApiKeySection />
+      </Section>
+
+      <Section
+        title="Codex OAuth"
+        description="Browser login/logout for Codex accounts. Switch accounts anytime without rerunning onboarding."
+      >
+        <CodexOAuthSection />
       </Section>
 
       {/* Future sections go here, e.g.:
